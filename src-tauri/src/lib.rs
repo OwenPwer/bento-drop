@@ -3,7 +3,7 @@ use qrcode::render::svg;
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -453,7 +453,7 @@ fn handle_client(app: AppHandle, state: Arc<Mutex<DropState>>, mut request: tiny
             let _ = fs::remove_file(&dest);
             let _ = request.respond(Response::from_string("ERR").with_status_code(500));
         }
-    } else if method == Method::Get && path_only.starts_with("/download/") {
+    } else if (method == Method::Get || method == Method::Head) && path_only.starts_with("/download/") {
         let id_str = path_only.trim_start_matches("/download/");
         let target = if let Ok(id) = id_str.parse::<usize>() {
             state
@@ -467,10 +467,87 @@ fn handle_client(app: AppHandle, state: Arc<Mutex<DropState>>, mut request: tiny
             None
         };
         if let Some(item) = target {
-            if let Ok(file) = File::open(&item.path) {
-                let disp = format!("attachment; filename=\"{}\"", item.name);
-                let header = Header::from_bytes(&b"Content-Disposition"[..], disp.as_bytes()).unwrap();
-                let _ = request.respond(Response::from_file(file).with_header(header));
+            if let Ok(mut file) = File::open(&item.path) {
+                let total_len = file.metadata().map(|m| m.len()).unwrap_or(item.size);
+                let mime = if item.name.to_lowercase().ends_with(".mp4") {
+                    "video/mp4"
+                } else {
+                    "application/octet-stream"
+                };
+
+                let ascii_name: String = item
+                    .name
+                    .chars()
+                    .map(|c| if c.is_ascii() && c != '"' { c } else { '_' })
+                    .collect();
+                let encoded_name: String = item
+                    .name
+                    .as_bytes()
+                    .iter()
+                    .map(|b| format!("%{:02X}", b))
+                    .collect();
+                let disp = format!(
+                    "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+                    ascii_name, encoded_name
+                );
+
+                let h_disp = Header::from_bytes(&b"Content-Disposition"[..], disp.as_bytes()).unwrap();
+                let h_type = Header::from_bytes(&b"Content-Type"[..], mime.as_bytes()).unwrap();
+                let h_ranges = Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap();
+
+                if method == Method::Head {
+                    let h_len = Header::from_bytes(&b"Content-Length"[..], total_len.to_string().as_bytes()).unwrap();
+                    let _ = request.respond(
+                        Response::empty(200)
+                            .with_header(h_disp)
+                            .with_header(h_type)
+                            .with_header(h_ranges)
+                            .with_header(h_len),
+                    );
+                    return;
+                }
+
+                let range_hdr = request
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Range"))
+                    .map(|h| h.value.as_str().to_string());
+
+                if let Some(r_val) = range_hdr {
+                    if let Some(spec) = r_val.strip_prefix("bytes=") {
+                        let mut parts = spec.splitn(2, '-');
+                        let start = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                        let end = parts
+                            .next()
+                            .and_then(|s| if s.is_empty() { None } else { s.parse::<u64>().ok() })
+                            .unwrap_or_else(|| total_len.saturating_sub(1))
+                            .min(total_len.saturating_sub(1));
+
+                        if start <= end && total_len > 0 && file.seek(SeekFrom::Start(start)).is_ok() {
+                            let chunk_len = end - start + 1;
+                            let cr = format!("bytes {}-{}/{}", start, end, total_len);
+                            let h_cr = Header::from_bytes(&b"Content-Range"[..], cr.as_bytes()).unwrap();
+                            let limited = file.take(chunk_len);
+                            let _ = request.respond(
+                                Response::new(
+                                    tiny_http::StatusCode(206),
+                                    vec![h_disp, h_type, h_ranges, h_cr],
+                                    limited,
+                                    Some(chunk_len as usize),
+                                    None,
+                                ),
+                            );
+                            return;
+                        }
+                    }
+                }
+
+                let _ = request.respond(
+                    Response::from_file(file)
+                        .with_header(h_disp)
+                        .with_header(h_type)
+                        .with_header(h_ranges),
+                );
                 return;
             }
         }

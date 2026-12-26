@@ -1,6 +1,6 @@
 [package]
 name = "bento-drop"
-version = "0.1.0"
+version = "0.1.1"
 description = "Bento Drop - Instant local Wi-Fi file transfer via QR code"
 authors = ["OwenPers"]
 edition = "2021"
