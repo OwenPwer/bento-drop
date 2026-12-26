@@ -1,0 +1,805 @@
+use local_ip_address::list_afinet_netifas;
+use qrcode::render::svg;
+use qrcode::QrCode;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::Write;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WindowEvent};
+use tauri_plugin_dialog::DialogExt;
+use tiny_http::{Header, Method, Response, Server};
+
+#[derive(Clone, Serialize)]
+struct SharedFile {
+    id: usize,
+    name: String,
+    path: String,
+    size: u64,
+}
+
+#[derive(Clone, Serialize)]
+struct ReceivedFile {
+    name: String,
+    path: String,
+    size: u64,
+}
+
+#[derive(Clone, Serialize)]
+struct DropInfo {
+    url: String,
+    qr_svg: String,
+    ips: Vec<String>,
+    current_ip: String,
+    port: u16,
+    token: String,
+    save_dir: String,
+    lang: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SharedConfig {
+    language: String,
+}
+
+struct DropState {
+    ips: Vec<String>,
+    ip_idx: usize,
+    port: u16,
+    token: String,
+    save_dir: PathBuf,
+    shared_files: Vec<SharedFile>,
+    received_files: Vec<ReceivedFile>,
+    next_id: usize,
+}
+
+impl DropState {
+    fn current_ip(&self) -> String {
+        self.ips
+            .get(self.ip_idx)
+            .cloned()
+            .unwrap_or_else(|| "127.0.0.1".to_string())
+    }
+
+    fn current_url(&self) -> String {
+        format!("http://{}:{}/?t={}", self.current_ip(), self.port, self.token)
+    }
+
+    fn build_qr(&self) -> String {
+        let url = self.current_url();
+        let code = QrCode::new(url.as_bytes()).unwrap();
+        code.render::<svg::Color>()
+            .min_dimensions(176, 176)
+            .dark_color(svg::Color("#16181E"))
+            .light_color(svg::Color("#F3F4F6"))
+            .build()
+    }
+}
+
+fn detect_lan_ips() -> Vec<String> {
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+
+    if let Ok(ifaces) = list_afinet_netifas() {
+        for (name, ip) in ifaces {
+            if let IpAddr::V4(v4) = ip {
+                if v4.is_loopback() || v4.is_link_local() {
+                    continue;
+                }
+                let lower = name.to_lowercase();
+                let is_virtual = [
+                    "virtual", "vmware", "vbox", "wsl", "hyper-v", "vethernet",
+                    "radmin", "hamachi", "zerotier", "tailscale", "wireguard", "tun", "tap",
+                ]
+                .iter()
+                .any(|k| lower.contains(k));
+
+                let ip_str = v4.to_string();
+                if !is_virtual && (ip_str.starts_with("192.168.") || ip_str.starts_with("10.")) {
+                    if !primary.contains(&ip_str) {
+                        primary.push(ip_str);
+                    }
+                } else if !secondary.contains(&ip_str) {
+                    secondary.push(ip_str);
+                }
+            }
+        }
+    }
+
+    primary.extend(secondary);
+    if primary.is_empty() {
+        primary.push("127.0.0.1".to_string());
+    }
+    primary
+}
+
+fn suite_shared_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("C:\\"))
+        .join("Bento")
+        .join("_shared")
+}
+
+fn ensure_bento_drop_layout() {
+    let base = dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("C:\\"))
+        .join("Bento");
+    let shared = base.join("_shared");
+    let mod_dir = base.join("bento-drop");
+    let _ = fs::create_dir_all(&shared);
+    let _ = fs::create_dir_all(&mod_dir);
+
+    let exe_str = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let manifest = serde_json::json!({
+        "id": "bento-drop",
+        "name": "Bento Drop",
+        "version": env!("CARGO_PKG_VERSION"),
+        "author": "OwenPers",
+        "description": "Local Wi-Fi file transfer between PC and phone via QR code",
+        "exe_path": exe_str,
+        "supports_hub": true
+    });
+    let _ = fs::write(
+        mod_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+    );
+}
+
+fn load_lang() -> String {
+    let cfg_path = suite_shared_dir().join("settings.json");
+    if let Ok(raw) = fs::read_to_string(cfg_path) {
+        if let Ok(cfg) = serde_json::from_str::<SharedConfig>(&raw) {
+            if cfg.language.eq_ignore_ascii_case("ru") {
+                return "ru".to_string();
+            }
+        }
+    }
+    "en".to_string()
+}
+
+fn save_lang(lang: &str) {
+    let shared = suite_shared_dir();
+    let _ = fs::create_dir_all(&shared);
+    let cfg = SharedConfig {
+        language: if lang.eq_ignore_ascii_case("ru") {
+            "ru".to_string()
+        } else {
+            "en".to_string()
+        },
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&cfg) {
+        let _ = fs::write(shared.join("settings.json"), json);
+    }
+}
+
+fn extract_query_param(url: &str, key: &str) -> Option<String> {
+    let query = url.split('?').nth(1)?;
+    for pair in query.split('&') {
+        let mut kv = pair.splitn(2, '=');
+        if kv.next() == Some(key) {
+            return kv.next().map(urlencoding_decode);
+        }
+    }
+    None
+}
+
+fn mobile_html(token: &str, lang: &str) -> String {
+    let is_ru = lang == "ru";
+    let (sub_txt, btn_txt, shelf_txt, empty_txt, loading_txt, sending_txt, done_txt) = if is_ru {
+        (
+            "Прямой обмен по Wi-Fi без сжатия",
+            "Отправить файлы на ПК",
+            "Доступно с ПК",
+            "Пока нет файлов с ПК",
+            "Загрузка списка...",
+            "Отправка",
+            "Отправлено на ПК",
+        )
+    } else {
+        (
+            "Direct lossless Wi-Fi transfer",
+            "Send Files to PC",
+            "Available from PC",
+            "No files shared from PC yet",
+            "Loading...",
+            "Sending",
+            "Sent to PC",
+        )
+    };
+
+    format!(
+        r#"<!doctype html>
+<html lang="{lang}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Bento Drop</title>
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; -webkit-tap-highlight-color: transparent; }}
+  body {{ background: #16181E; color: #F3F4F6; min-height: 100dvh; padding: 16px; display: flex; justify-content: center; }}
+  .wrap {{ width: 100%; max-width: 440px; display: flex; flex-direction: column; gap: 14px; }}
+  .header {{ display: flex; align-items: center; justify-content: space-between; padding: 4px 2px; }}
+  .brand {{ display: flex; align-items: center; gap: 9px; font-size: 17px; font-weight: 700; letter-spacing: -0.2px; }}
+  .dot {{ width: 9px; height: 9px; border-radius: 50%; background: #73DACA; box-shadow: 0 0 10px rgba(115, 218, 202, 0.55); }}
+  .pin-tag {{ font-size: 11px; font-weight: 600; color: #7AA2F7; background: rgba(122, 162, 247, 0.12); border: 1px solid rgba(122, 162, 247, 0.25); padding: 4px 9px; border-radius: 99px; letter-spacing: 0.4px; }}
+  .card {{ background: #1E212A; border: 1px solid rgba(255,255,255,0.08); border-radius: 16px; padding: 18px; }}
+  .sub {{ font-size: 13px; color: #8E95A5; margin-bottom: 14px; }}
+  .drop-area {{ display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; background: rgba(122, 162, 247, 0.08); border: 1.5px dashed rgba(122, 162, 247, 0.45); border-radius: 14px; padding: 22px 16px; cursor: pointer; transition: transform 0.12s ease, background 0.15s ease; }}
+  .drop-area:active {{ transform: scale(0.985); background: rgba(122, 162, 247, 0.15); }}
+  .plus-circle {{ width: 42px; height: 42px; border-radius: 12px; background: #7AA2F7; color: #12141A; display: flex; align-items: center; justify-content: center; font-size: 24px; font-weight: 700; }}
+  .upload-label {{ font-size: 15px; font-weight: 700; color: #F3F4F6; }}
+  .progress-box {{ margin-top: 14px; display: none; }}
+  .progress-meta {{ display: flex; justify-content: space-between; font-size: 12px; color: #9CA3AF; margin-bottom: 6px; }}
+  .progress-meta span:first-child {{ white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 78%; }}
+  .bar-wrap {{ width: 100%; height: 7px; background: #14161C; border-radius: 99px; overflow: hidden; }}
+  .bar-fill {{ height: 100%; width: 0%; background: linear-gradient(90deg, #7AA2F7, #73DACA); border-radius: 99px; transition: width 0.12s linear; }}
+  .status {{ margin-top: 10px; font-size: 13px; font-weight: 600; color: #73DACA; text-align: center; min-height: 18px; }}
+  .sec-head {{ display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }}
+  .sec-title {{ font-size: 13px; font-weight: 600; color: #8E95A5; }}
+  .count-pill {{ font-size: 11px; font-weight: 600; color: #8E95A5; background: #16181E; padding: 2px 8px; border-radius: 99px; border: 1px solid rgba(255,255,255,0.06); }}
+  .file-row {{ display: flex; align-items: center; justify-content: space-between; background: #16181E; border: 1px solid rgba(255,255,255,0.07); border-radius: 13px; padding: 12px 14px; text-decoration: none; color: inherit; margin-bottom: 8px; transition: border-color 0.15s ease, transform 0.1s ease; }}
+  .file-row:last-child {{ margin-bottom: 0; }}
+  .file-row:active {{ transform: scale(0.99); border-color: rgba(122, 162, 247, 0.45); }}
+  .f-info {{ overflow: hidden; padding-right: 12px; }}
+  .f-name {{ font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+  .f-size {{ font-size: 12px; color: #8E95A5; margin-top: 3px; }}
+  .dl-btn {{ background: rgba(122,162,247,0.16); color: #7AA2F7; width: 34px; height: 34px; border-radius: 10px; display: flex; align-items: center; justify-content: center; font-size: 16px; font-weight: 700; flex-shrink: 0; }}
+  .empty {{ font-size: 13px; color: #6B7280; text-align: center; padding: 18px 0; background: #16181E; border-radius: 12px; border: 1px solid rgba(255,255,255,0.04); }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div class="brand"><span class="dot"></span> Bento Drop</div>
+    <span class="pin-tag">PIN • {token}</span>
+  </div>
+  <div class="card">
+    <div class="sub">{sub_txt}</div>
+    <label class="drop-area">
+      <div class="plus-circle">+</div>
+      <div class="upload-label">{btn_txt}</div>
+      <input type="file" id="picker" multiple style="display:none">
+    </label>
+    <div class="progress-box" id="prog-box">
+      <div class="progress-meta">
+        <span id="prog-name">{sending_txt}...</span>
+        <span id="prog-pct">0%</span>
+      </div>
+      <div class="bar-wrap"><div class="bar-fill" id="bar-fill"></div></div>
+    </div>
+    <div class="status" id="st"></div>
+  </div>
+  <div class="card">
+    <div class="sec-head">
+      <span class="sec-title">{shelf_txt}</span>
+      <span class="count-pill" id="f-count">0</span>
+    </div>
+    <div id="pc-files"><div class="empty">{loading_txt}</div></div>
+  </div>
+</div>
+<script>
+const TOKEN = "{token}";
+const TXT_EMPTY = "{empty_txt}";
+const TXT_DONE = "{done_txt}";
+const picker = document.getElementById('picker');
+const st = document.getElementById('st');
+const progBox = document.getElementById('prog-box');
+const progName = document.getElementById('prog-name');
+const progPct = document.getElementById('prog-pct');
+const barFill = document.getElementById('bar-fill');
+const pcFiles = document.getElementById('pc-files');
+const fCount = document.getElementById('f-count');
+
+function fmtSize(bytes) {{
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+  return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+}}
+
+function sendFile(file, idx, total) {{
+  return new Promise((resolve) => {{
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `/upload?t=${{TOKEN}}&name=${{encodeURIComponent(file.name)}}`);
+    xhr.upload.onprogress = (e) => {{
+      if (e.lengthComputable) {{
+        const pct = Math.round((e.loaded / e.total) * 100);
+        barFill.style.width = pct + '%';
+        progName.textContent = `(${{idx}}/${{total}}) ${{file.name}}`;
+        progPct.textContent = pct + '%';
+      }}
+    }};
+    xhr.onload = () => resolve(xhr.status === 200);
+    xhr.onerror = () => resolve(false);
+    xhr.send(file);
+  }});
+}}
+
+picker.addEventListener('change', async () => {{
+  const files = Array.from(picker.files || []);
+  if (!files.length) return;
+  st.textContent = '';
+  progBox.style.display = 'block';
+  barFill.style.width = '0%';
+  let okCount = 0;
+  for (let i = 0; i < files.length; i++) {{
+    const ok = await sendFile(files[i], i + 1, files.length);
+    if (ok) okCount++;
+  }}
+  progBox.style.display = 'none';
+  st.textContent = `✓ ${{TXT_DONE}}: ${{okCount}}/${{files.length}}`;
+  picker.value = '';
+}});
+
+async function refreshList() {{
+  try {{
+    const res = await fetch(`/api/files?t=${{TOKEN}}`);
+    if (!res.ok) return;
+    const list = await res.json();
+    fCount.textContent = list.length;
+    if (!list.length) {{
+      pcFiles.innerHTML = `<div class="empty">${{TXT_EMPTY}}</div>`;
+      return;
+    }}
+    pcFiles.innerHTML = list.map(f => {{
+      return `<a class="file-row" href="/download/${{f.id}}?t=${{TOKEN}}" download="${{f.name}}">
+        <div class="f-info">
+          <div class="f-name">${{f.name}}</div>
+          <div class="f-size">${{fmtSize(f.size)}}</div>
+        </div>
+        <span class="dl-btn">↓</span>
+      </a>`;
+    }}).join('');
+  }} catch (_) {{}}
+}}
+
+refreshList();
+setInterval(refreshList, 2000);
+</script>
+</body>
+</html>"#
+    )
+}
+
+fn handle_client(app: AppHandle, state: Arc<Mutex<DropState>>, mut request: tiny_http::Request) {
+    let url_str = request.url().to_string();
+    let method = request.method().clone();
+    let expected_token = { state.lock().unwrap().token.clone() };
+    let req_token = extract_query_param(&url_str, "t").unwrap_or_default();
+    if req_token != expected_token {
+        let _ = request.respond(Response::from_string("Unauthorized: scan QR code").with_status_code(401));
+        return;
+    }
+    let path_only = url_str.split('?').next().unwrap_or("/");
+    if method == Method::Get && path_only == "/" {
+        let lang = load_lang();
+        let html = mobile_html(&expected_token, &lang);
+        let header = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
+        let _ = request.respond(Response::from_string(html).with_header(header));
+    } else if method == Method::Get && path_only == "/api/files" {
+        let json = {
+            let st = state.lock().unwrap();
+            serde_json::to_string(&st.shared_files).unwrap_or_else(|_| "[]".to_string())
+        };
+        let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+        let _ = request.respond(Response::from_string(json).with_header(header));
+    } else if method == Method::Post && path_only == "/upload" {
+        let decoded = extract_query_param(&url_str, "name").unwrap_or_else(|| "file.bin".to_string());
+        let safe_name = PathBuf::from(&decoded)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "uploaded_file".to_string());
+        let save_dir = { state.lock().unwrap().save_dir.clone() };
+        let _ = fs::create_dir_all(&save_dir);
+        let mut dest = save_dir.join(&safe_name);
+        let mut idx = 2usize;
+        while dest.exists() {
+            let stem = PathBuf::from(&safe_name)
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            let ext = PathBuf::from(&safe_name)
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            dest = save_dir.join(format!("{}_{}{}", stem, idx, ext));
+            idx += 1;
+        }
+        let mut ok = false;
+        let mut written = 0u64;
+        if let Ok(mut file) = File::create(&dest) {
+            let reader = request.as_reader();
+            let mut buf = [0u8; 65536];
+            ok = true;
+            loop {
+                match std::io::Read::read(reader, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if file.write_all(&buf[..n]).is_err() {
+                            ok = false;
+                            break;
+                        }
+                        written += n as u64;
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ok {
+            let rec = ReceivedFile {
+                name: dest.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                path: dest.to_string_lossy().to_string(),
+                size: written,
+            };
+            {
+                let mut st = state.lock().unwrap();
+                st.received_files.insert(0, rec.clone());
+                st.received_files.truncate(20);
+            }
+            let _ = app.emit("file-received", rec);
+            let _ = request.respond(Response::from_string("OK"));
+        } else {
+            let _ = fs::remove_file(&dest);
+            let _ = request.respond(Response::from_string("ERR").with_status_code(500));
+        }
+    } else if method == Method::Get && path_only.starts_with("/download/") {
+        let id_str = path_only.trim_start_matches("/download/");
+        let target = if let Ok(id) = id_str.parse::<usize>() {
+            state
+                .lock()
+                .unwrap()
+                .shared_files
+                .iter()
+                .find(|f| f.id == id)
+                .cloned()
+        } else {
+            None
+        };
+        if let Some(item) = target {
+            if let Ok(file) = File::open(&item.path) {
+                let disp = format!("attachment; filename=\"{}\"", item.name);
+                let header = Header::from_bytes(&b"Content-Disposition"[..], disp.as_bytes()).unwrap();
+                let _ = request.respond(Response::from_file(file).with_header(header));
+                return;
+            }
+        }
+        let _ = request.respond(Response::from_string("Not found").with_status_code(404));
+    } else {
+        let _ = request.respond(Response::from_string("Not found").with_status_code(404));
+    }
+}
+
+fn start_http_server(app: AppHandle, state: Arc<Mutex<DropState>>, server: Server) {
+    for request in server.incoming_requests() {
+        let app_c = app.clone();
+        let st_c = state.clone();
+        thread::spawn(move || handle_client(app_c, st_c, request));
+    }
+}
+
+fn urlencoding_decode(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[tauri::command]
+fn get_drop_info(state: tauri::State<'_, Arc<Mutex<DropState>>>) -> DropInfo {
+    let st = state.lock().unwrap();
+    DropInfo {
+        url: st.current_url(),
+        qr_svg: st.build_qr(),
+        ips: st.ips.clone(),
+        current_ip: st.current_ip(),
+        port: st.port,
+        token: st.token.clone(),
+        save_dir: st.save_dir.to_string_lossy().to_string(),
+        lang: load_lang(),
+    }
+}
+
+#[tauri::command]
+fn cycle_ip(state: tauri::State<'_, Arc<Mutex<DropState>>>) -> DropInfo {
+    let mut st = state.lock().unwrap();
+    if st.ips.len() > 1 {
+        st.ip_idx = (st.ip_idx + 1) % st.ips.len();
+    }
+    DropInfo {
+        url: st.current_url(),
+        qr_svg: st.build_qr(),
+        ips: st.ips.clone(),
+        current_ip: st.current_ip(),
+        port: st.port,
+        token: st.token.clone(),
+        save_dir: st.save_dir.to_string_lossy().to_string(),
+        lang: load_lang(),
+    }
+}
+
+#[tauri::command]
+fn set_drop_lang(lang: String) {
+    save_lang(&lang);
+}
+
+#[tauri::command]
+async fn pick_and_share_files(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<Mutex<DropState>>>,
+) -> Result<Vec<SharedFile>, String> {
+    let picked = app.dialog().file().blocking_pick_files();
+    let mut st = state.lock().unwrap();
+    if let Some(files) = picked {
+        for fp in files {
+            if let Ok(p) = fp.into_path() {
+                if p.is_file() {
+                    let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    let id = st.next_id;
+                    st.next_id += 1;
+                    st.shared_files.push(SharedFile {
+                        id,
+                        name,
+                        path: p.to_string_lossy().to_string(),
+                        size,
+                    });
+                }
+            }
+        }
+    }
+    Ok(st.shared_files.clone())
+}
+
+#[tauri::command]
+fn add_shared_files(
+    state: tauri::State<'_, Arc<Mutex<DropState>>>,
+    paths: Vec<String>,
+) -> Vec<SharedFile> {
+    let mut st = state.lock().unwrap();
+    for raw in paths {
+        let p = PathBuf::from(&raw);
+        if p.is_file() {
+            let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            let id = st.next_id;
+            st.next_id += 1;
+            st.shared_files.push(SharedFile {
+                id,
+                name,
+                path: p.to_string_lossy().to_string(),
+                size,
+            });
+        }
+    }
+    st.shared_files.clone()
+}
+
+#[tauri::command]
+fn remove_shared_file(state: tauri::State<'_, Arc<Mutex<DropState>>>, id: usize) -> Vec<SharedFile> {
+    let mut st = state.lock().unwrap();
+    st.shared_files.retain(|f| f.id != id);
+    st.shared_files.clone()
+}
+
+#[tauri::command]
+fn open_save_dir(state: tauri::State<'_, Arc<Mutex<DropState>>>) {
+    let dir = state.lock().unwrap().save_dir.clone();
+    let _ = Command::new("explorer").arg(dir).spawn();
+}
+
+#[tauri::command]
+fn reveal_file(path: String) {
+    let p = Path::new(&path);
+    if p.exists() {
+        let _ = Command::new("explorer")
+            .arg(format!("/select,{}", path))
+            .spawn();
+    }
+}
+
+#[tauri::command]
+fn show_main_win(app: AppHandle) {
+    if let Some(m) = app.get_webview_window("menu") {
+        let _ = m.hide();
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+#[tauri::command]
+fn hide_or_quit(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+}
+
+#[tauri::command]
+fn get_autostart() -> bool {
+    Command::new("reg")
+        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "BentoDrop"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn toggle_autostart() -> bool {
+    if get_autostart() {
+        let _ = Command::new("reg")
+            .args(["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "BentoDrop", "/f"])
+            .output();
+        false
+    } else if let Ok(exe) = std::env::current_exe() {
+        let _ = Command::new("reg")
+            .args(["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "BentoDrop", "/t", "REG_SZ", "/d", &format!("\"{}\"", exe.display()), "/f"])
+            .output();
+        true
+    } else {
+        false
+    }
+}
+#[tauri::command]
+fn quit_drop(app: AppHandle) {
+    app.exit(0);
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    ensure_bento_drop_layout();
+    let ips = detect_lan_ips();
+    let server = Server::http("0.0.0.0:0").expect("Failed to bind local server");
+    let port = server.server_addr().to_ip().map(|a| a.port()).unwrap_or(8080);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let token = format!("{:04}", nanos % 10000);
+    let downloads = dirs::download_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
+    let state = Arc::new(Mutex::new(DropState {
+        ips,
+        ip_idx: 0,
+        port,
+        token,
+        save_dir: downloads,
+        shared_files: Vec::new(),
+        received_files: Vec::new(),
+        next_id: 1,
+    }));
+    let server_state = state.clone();
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec![])))
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![
+            get_drop_info,
+            cycle_ip,
+            set_drop_lang,
+            pick_and_share_files,
+            add_shared_files,
+            remove_shared_file,
+            open_save_dir,
+            reveal_file,
+            show_main_win,
+            hide_or_quit,
+            get_autostart, toggle_autostart, quit_drop])
+        .setup(move |app| {
+            let hub_mode = std::env::args().any(|a| a == "--hub-mode");
+            let handle = app.handle().clone();
+            if !hub_mode {
+                let tray_icon = app.default_window_icon().cloned().unwrap();
+                let _tray = TrayIconBuilder::new()
+                    .icon(tray_icon)
+                    .tooltip("Bento Drop")
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button,
+                            button_state: MouseButtonState::Up,
+                            position,
+                            ..
+                        } = event
+                        {
+                            let app = tray.app_handle();
+                            match button {
+                                MouseButton::Left => {
+                                    if let Some(m) = app.get_webview_window("menu") {
+                                        let _ = m.hide();
+                                    }
+                                    if let Some(win) = app.get_webview_window("main") {
+                                        if win.is_visible().unwrap_or(false) {
+                                            let _ = win.hide();
+                                        } else {
+                                            let _ = win.show();
+                                            let _ = win.unminimize();
+                                            let _ = win.set_focus();
+                                        }
+                                    }
+                                }
+                                MouseButton::Right => {
+                                    if let Some(menu_win) = app.get_webview_window("menu") {
+                                        if menu_win.is_visible().unwrap_or(false) {
+                                            let _ = menu_win.hide();
+                                        } else {
+                                            if let Ok(Some(monitor)) = menu_win.primary_monitor() {
+                                                let scale = monitor.scale_factor();
+                                                let scr_w = monitor.size().width as i32;
+                                                let scr_h = monitor.size().height as i32;
+                                                let w = (196.0 * scale) as i32;
+                                                let h = (148.0 * scale) as i32;
+                                                let x = (position.x as i32 - w / 2)
+                                                    .clamp(10, scr_w - w - 10);
+                                                let y = if position.y as i32 > scr_h / 2 {
+                                                    (position.y as i32 - h - (10.0 * scale) as i32)
+                                                        .max(10)
+                                                } else {
+                                                    (position.y as i32 + (10.0 * scale) as i32)
+                                                        .min(scr_h - h - 10)
+                                                };
+                                                let _ = menu_win
+                                                    .set_position(PhysicalPosition::new(x, y));
+                                            }
+                                            let _ = app.emit_to("menu", "refresh-menu", ());
+                                            let _ = menu_win.show();
+                                            let _ = menu_win.set_focus();
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    })
+                    .build(app)?;
+            }
+            if let Some(menu_win) = app.get_webview_window("menu") {
+                let m_clone = menu_win.clone();
+                menu_win.on_window_event(move |event| {
+                    if let WindowEvent::Focused(false) = event {
+                        let _ = m_clone.hide();
+                    }
+                });
+            }
+            if let Some(main_win) = app.get_webview_window("main") {
+                let win_clone = main_win.clone();
+                main_win.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = win_clone.hide();
+                    }
+                });
+            }
+            thread::spawn(move || start_http_server(handle, server_state, server));
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running Bento Drop");
+}

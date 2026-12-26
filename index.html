@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Bento Drop</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div id="view-main" class="bento-shell hidden">
+      <div class="titlebar" data-tauri-drag-region>
+        <div class="brand" data-tauri-drag-region>
+          <span class="dot"></span>
+          <span class="brand-name" data-tauri-drag-region>Bento Drop</span>
+          <span class="pin-pill" id="pin-badge" data-tauri-drag-region>PIN: ----</span>
+        </div>
+        <div class="controls">
+          <button class="pill-btn" id="btn-open-dir" data-i18n="openDir">Downloads ↗</button>
+          <div class="lang-switch" id="lang-switch" data-active="en">
+            <div class="lang-thumb"></div>
+            <button class="lang-opt active" data-lang="en">EN</button>
+            <button class="lang-opt" data-lang="ru">RU</button>
+          </div>
+          <button class="close-btn" id="btn-close">✕</button>
+        </div>
+      </div>
+
+      <div class="grid-body" id="grid-body">
+        <div class="bento-card qr-panel">
+          <div>
+            <div id="qr-box" class="qr-box"></div>
+            <div class="qr-hint" data-i18n="hint">Scan with phone camera</div>
+          </div>
+          <div class="ip-row">
+            <button class="url-pill" id="qr-url" title="Copy URL"><span class="url-blur" id="qr-url-text">192.168.0.0:0000</span></button>
+            <button class="ip-switch hidden" id="btn-next-ip" title="Switch IP">⇄</button>
+          </div>
+        </div>
+
+        <div class="bento-card drop-panel" id="drop-zone">
+          <div class="panel-header">
+            <span class="panel-title" data-i18n="dropTitle">PC → Phone Shelf</span>
+            <button class="accent-btn" id="btn-select" data-i18n="selectBtn">+ Select</button>
+          </div>
+          <div id="file-list" class="file-list">
+            <div class="empty" id="empty-hint" data-i18n="empty">Drag & drop files here or click + Select</div>
+          </div>
+          <div class="footer-bar">
+            <span class="status-txt" id="status-bar" data-i18n="ready">Same Wi-Fi required</span>
+            <span class="drop-badge hidden" id="rx-counter">↓ 0</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="view-menu" class="menu-shell hidden">
+      <div class="menu-header">
+        <span class="dot"></span>
+        <div class="menu-meta">
+          <span class="menu-title">Bento Drop</span>
+          <span class="menu-sub" id="m-sub">Wi-Fi server active</span>
+        </div>
+      </div>
+      <div class="menu-sep"></div>
+      <button class="menu-item primary" id="m-open" data-i18n="mOpen">Open Bento Drop</button>
+      <button class="menu-item" id="m-auto">Autostart: Off</button><div class="menu-sep"></div>
+      <button class="menu-item danger" id="m-quit" data-i18n="mQuit">Quit</button>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
