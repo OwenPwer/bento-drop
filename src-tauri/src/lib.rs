@@ -2,14 +2,18 @@ use local_ip_address::list_afinet_netifas;
 use qrcode::render::svg;
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
@@ -40,6 +44,8 @@ struct DropInfo {
     token: String,
     save_dir: String,
     lang: String,
+    phone_connected: bool,
+    last_text: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -56,6 +62,9 @@ struct DropState {
     shared_files: Vec<SharedFile>,
     received_files: Vec<ReceivedFile>,
     next_id: usize,
+    failed_auth: HashMap<String, (u8, Option<Instant>)>,
+    last_ping: Option<Instant>,
+    last_text: Option<String>,
 }
 
 impl DropState {
@@ -282,6 +291,16 @@ fn mobile_html(token: &str, lang: &str) -> String {
       <span class="count-pill" id="f-count">0</span>
     </div>
     <div id="pc-files"><div class="empty">{loading_txt}</div></div>
+    <a id="dl-all-btn" href="/download-all?t={token}" download="Bento_Drop_Files.zip" style="display:none; margin-top:10px; text-align:center; background:rgba(122,162,247,0.14); border:1px solid rgba(122,162,247,0.35); color:#7AA2F7; padding:10px; border-radius:11px; font-size:13px; font-weight:600; text-decoration:none;">↓ ZIP</a>
+  </div>
+  <div class="card">
+    <div class="sec-head">
+      <span class="sec-title">Text / Link → PC</span>
+    </div>
+    <div style="display:flex; gap:8px;">
+      <input id="txt-input" type="text" placeholder="https://..." style="flex:1; background:#16181E; border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:10px 12px; color:#F3F4F6; font-size:13px; outline:none;">
+      <button id="txt-send" style="background:#7AA2F7; color:#12141A; border:none; border-radius:10px; padding:0 14px; font-size:13px; font-weight:700; cursor:pointer;">→</button>
+    </div>
   </div>
 </div>
 <script>
@@ -360,6 +379,20 @@ async function refreshList() {{
   }} catch (_) {{}}
 }}
 
+const txtInput = document.getElementById('txt-input');
+const txtSend = document.getElementById('txt-send');
+if (txtSend && txtInput) {{
+  txtSend.addEventListener('click', async () => {{
+    const val = txtInput.value.trim();
+    if (!val) return;
+    const res = await fetch(`/api/text?t=${{TOKEN}}`, {{ method: 'POST', body: val }});
+    if (res.ok) {{
+      txtInput.value = '';
+      st.textContent = `✓ ${{TXT_DONE}}`;
+    }}
+  }});
+}}
+
 refreshList();
 setInterval(refreshList, 2000);
 </script>
@@ -371,12 +404,51 @@ setInterval(refreshList, 2000);
 fn handle_client(app: AppHandle, state: Arc<Mutex<DropState>>, mut request: tiny_http::Request) {
     let url_str = request.url().to_string();
     let method = request.method().clone();
-    let expected_token = { state.lock().unwrap().token.clone() };
+    let client_ip = request
+        .remote_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let expected_token = {
+        let mut st = state.lock().unwrap();
+        if let Some((fails, blocked_until)) = st.failed_auth.get(&client_ip).cloned() {
+            if let Some(until) = blocked_until {
+                if Instant::now() < until {
+                    let _ = request.respond(
+                        Response::from_string("Too many invalid PIN attempts. Try again in 60s.")
+                            .with_status_code(429),
+                    );
+                    return;
+                } else {
+                    st.failed_auth.remove(&client_ip);
+                }
+            } else if fails >= 5 {
+                st.failed_auth.insert(client_ip.clone(), (fails, Some(Instant::now() + Duration::from_secs(60))));
+                let _ = request.respond(
+                    Response::from_string("Too many invalid PIN attempts. Try again in 60s.")
+                        .with_status_code(429),
+                );
+                return;
+            }
+        }
+        st.token.clone()
+    };
+
     let req_token = extract_query_param(&url_str, "t").unwrap_or_default();
     if req_token != expected_token {
+        let mut st = state.lock().unwrap();
+        let entry = st.failed_auth.entry(client_ip).or_insert((0, None));
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= 5 {
+            entry.1 = Some(Instant::now() + Duration::from_secs(60));
+        }
         let _ = request.respond(Response::from_string("Unauthorized: scan QR code").with_status_code(401));
         return;
+    } else {
+        let mut st = state.lock().unwrap();
+        st.failed_auth.remove(&client_ip);
     }
+
     let path_only = url_str.split('?').next().unwrap_or("/");
     if method == Method::Get && path_only == "/" {
         let lang = load_lang();
@@ -385,17 +457,95 @@ fn handle_client(app: AppHandle, state: Arc<Mutex<DropState>>, mut request: tiny
         let _ = request.respond(Response::from_string(html).with_header(header));
     } else if method == Method::Get && path_only == "/api/files" {
         let json = {
-            let st = state.lock().unwrap();
+            let mut st = state.lock().unwrap();
+            st.last_ping = Some(Instant::now());
             serde_json::to_string(&st.shared_files).unwrap_or_else(|_| "[]".to_string())
         };
         let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
         let _ = request.respond(Response::from_string(json).with_header(header));
+    } else if method == Method::Post && path_only == "/api/text" {
+        let mut body = String::new();
+        if std::io::Read::read_to_string(request.as_reader(), &mut body).is_ok() {
+            let trimmed = body.trim().to_string();
+            if !trimmed.is_empty() && trimmed.len() <= 32768 {
+                {
+                    let mut st = state.lock().unwrap();
+                    st.last_text = Some(trimmed.clone());
+                }
+                // Копируем в буфер обмена Windows через скрытый clip.exe (UTF-16LE)
+                if let Ok(mut child) = Command::new("cmd")
+                    .args(["/C", "clip"])
+                    .creation_flags(0x08000000)
+                    .stdin(Stdio::piped())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(trimmed.as_bytes());
+                    }
+                    let _ = child.wait();
+                }
+                let _ = app.emit("text-received", trimmed);
+                let _ = request.respond(Response::from_string("OK"));
+                return;
+            }
+        }
+        let _ = request.respond(Response::from_string("Bad text").with_status_code(400));
+    } else if method == Method::Get && path_only == "/download-all" {
+        let files_snapshot = { state.lock().unwrap().shared_files.clone() };
+        if files_snapshot.is_empty() {
+            let _ = request.respond(Response::from_string("No files").with_status_code(404));
+            return;
+        }
+        let tmp_zip = std::env::temp_dir().join(format!(
+            "bento_drop_bundle_{}.zip",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()
+        ));
+        let built = (|| -> std::io::Result<()> {
+            let zf = File::create(&tmp_zip)?;
+            let mut zw = ZipWriter::new(zf);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            let mut used_names = std::collections::HashSet::new();
+            for item in &files_snapshot {
+                if let Ok(mut src) = File::open(&item.path) {
+                    let mut entry_name = item.name.clone();
+                    let mut n = 2usize;
+                    while !used_names.insert(entry_name.clone()) {
+                        entry_name = format!("{}_{}", n, item.name);
+                        n += 1;
+                    }
+                    zw.start_file(entry_name, opts)?;
+                    std::io::copy(&mut src, &mut zw)?;
+                }
+            }
+            zw.finish()?;
+            Ok(())
+        })();
+
+        if built.is_ok() {
+            if let Ok(zf) = File::open(&tmp_zip) {
+                let disp = Header::from_bytes(&b"Content-Disposition"[..], &b"attachment; filename=\"Bento_Drop_Files.zip\""[..]).unwrap();
+                let ctype = Header::from_bytes(&b"Content-Type"[..], &b"application/zip"[..]).unwrap();
+                let _ = request.respond(Response::from_file(zf).with_header(disp).with_header(ctype));
+                let _ = fs::remove_file(&tmp_zip);
+                return;
+            }
+        }
+        let _ = fs::remove_file(&tmp_zip);
+        let _ = request.respond(Response::from_string("ZIP failed").with_status_code(500));
     } else if method == Method::Post && path_only == "/upload" {
         let decoded = extract_query_param(&url_str, "name").unwrap_or_else(|| "file.bin".to_string());
-        let safe_name = PathBuf::from(&decoded)
+        let mut safe_name = PathBuf::from(&decoded)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "uploaded_file".to_string());
+
+        // Защита от случайного сохранения исполняемых скриптов с телефона
+        let lower_name = safe_name.to_lowercase();
+        let dangerous_exts = [".bat", ".cmd", ".ps1", ".vbs", ".scr", ".pif", ".hta"];
+        if dangerous_exts.iter().any(|ext| lower_name.ends_with(ext)) {
+            safe_name.push_str(".txt");
+        }
+
         let save_dir = { state.lock().unwrap().save_dir.clone() };
         let _ = fs::create_dir_all(&save_dir);
         let mut dest = save_dir.join(&safe_name);
@@ -413,9 +563,17 @@ fn handle_client(app: AppHandle, state: Arc<Mutex<DropState>>, mut request: tiny
             dest = save_dir.join(format!("{}_{}{}", stem, idx, ext));
             idx += 1;
         }
+
+        // Атомарная запись через временный .bentopart (защита от гонки с Bento Cleaner)
+        let part_path = dest.with_extension(
+            dest.extension()
+                .map(|e| format!("{}.bentopart", e.to_string_lossy()))
+                .unwrap_or_else(|| "bentopart".to_string()),
+        );
+
         let mut ok = false;
         let mut written = 0u64;
-        if let Ok(mut file) = File::create(&dest) {
+        if let Ok(mut file) = File::create(&part_path) {
             let reader = request.as_reader();
             let mut buf = [0u8; 65536];
             ok = true;
@@ -435,8 +593,10 @@ fn handle_client(app: AppHandle, state: Arc<Mutex<DropState>>, mut request: tiny
                     }
                 }
             }
+            let _ = file.flush();
         }
-        if ok {
+
+        if ok && fs::rename(&part_path, &dest).is_ok() {
             let rec = ReceivedFile {
                 name: dest.file_name().unwrap_or_default().to_string_lossy().to_string(),
                 path: dest.to_string_lossy().to_string(),
@@ -450,6 +610,7 @@ fn handle_client(app: AppHandle, state: Arc<Mutex<DropState>>, mut request: tiny
             let _ = app.emit("file-received", rec);
             let _ = request.respond(Response::from_string("OK"));
         } else {
+            let _ = fs::remove_file(&part_path);
             let _ = fs::remove_file(&dest);
             let _ = request.respond(Response::from_string("ERR").with_status_code(500));
         }
@@ -601,6 +762,8 @@ fn get_drop_info(state: tauri::State<'_, Arc<Mutex<DropState>>>) -> DropInfo {
         token: st.token.clone(),
         save_dir: st.save_dir.to_string_lossy().to_string(),
         lang: load_lang(),
+        phone_connected: st.last_ping.map(|t| t.elapsed() < Duration::from_secs(8)).unwrap_or(false),
+        last_text: st.last_text.clone(),
     }
 }
 
@@ -619,6 +782,8 @@ fn cycle_ip(state: tauri::State<'_, Arc<Mutex<DropState>>>) -> DropInfo {
         token: st.token.clone(),
         save_dir: st.save_dir.to_string_lossy().to_string(),
         lang: load_lang(),
+        phone_connected: st.last_ping.map(|t| t.elapsed() < Duration::from_secs(8)).unwrap_or(false),
+        last_text: st.last_text.clone(),
     }
 }
 
@@ -722,31 +887,6 @@ fn hide_or_quit(app: AppHandle) {
 }
 
 #[tauri::command]
-fn get_autostart() -> bool {
-    Command::new("reg")
-        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "BentoDrop"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-#[tauri::command]
-fn toggle_autostart() -> bool {
-    if get_autostart() {
-        let _ = Command::new("reg")
-            .args(["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "BentoDrop", "/f"])
-            .output();
-        false
-    } else if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new("reg")
-            .args(["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "BentoDrop", "/t", "REG_SZ", "/d", &format!("\"{}\"", exe.display()), "/f"])
-            .output();
-        true
-    } else {
-        false
-    }
-}
-#[tauri::command]
 fn quit_drop(app: AppHandle) {
     app.exit(0);
 }
@@ -755,7 +895,7 @@ fn quit_drop(app: AppHandle) {
 pub fn run() {
     ensure_bento_drop_layout();
     let ips = detect_lan_ips();
-    let server = Server::http("0.0.0.0:0").expect("Failed to bind local server");
+    let server = Server::http("0.0.0.0:58420").or_else(|_| Server::http("0.0.0.0:0")).expect("Failed to bind local server");
     let port = server.server_addr().to_ip().map(|a| a.port()).unwrap_or(8080);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -772,9 +912,19 @@ pub fn run() {
         shared_files: Vec::new(),
         received_files: Vec::new(),
         next_id: 1,
+        failed_auth: HashMap::new(),
+        last_ping: None,
+        last_text: None,
     }));
     let server_state = state.clone();
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec![])))
         .manage(state)
@@ -789,7 +939,7 @@ pub fn run() {
             reveal_file,
             show_main_win,
             hide_or_quit,
-            get_autostart, toggle_autostart, quit_drop])
+            quit_drop])
         .setup(move |app| {
             let hub_mode = std::env::args().any(|a| a == "--hub-mode");
             let handle = app.handle().clone();
