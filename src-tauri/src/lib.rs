@@ -1,6 +1,6 @@
 use local_ip_address::list_afinet_netifas;
 use qrcode::render::svg;
-use qrcode::QrCode;
+use qrcode::{EcLevel, QrCode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -11,6 +11,7 @@ use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -81,11 +82,13 @@ impl DropState {
 
     fn build_qr(&self) -> String {
         let url = self.current_url();
-        let code = QrCode::new(url.as_bytes()).unwrap();
+        let code = QrCode::with_error_correction_level(url.as_bytes(), EcLevel::M)
+            .unwrap_or_else(|_| QrCode::new(url.as_bytes()).unwrap());
         code.render::<svg::Color>()
-            .min_dimensions(176, 176)
-            .dark_color(svg::Color("#16181E"))
-            .light_color(svg::Color("#F3F4F6"))
+            .min_dimensions(200, 200)
+            .quiet_zone(true)
+            .dark_color(svg::Color("#121419"))
+            .light_color(svg::Color("#E5E7EB"))
             .build()
     }
 }
@@ -297,10 +300,10 @@ fn mobile_html(token: &str, lang: &str) -> String {
     <div class="sec-head">
       <span class="sec-title">Text / Link → PC</span>
     </div>
-    <div style="display:flex; gap:8px;">
-      <input id="txt-input" type="text" placeholder="https://..." style="flex:1; background:#16181E; border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:10px 12px; color:#F3F4F6; font-size:13px; outline:none;">
-      <button id="txt-send" style="background:#7AA2F7; color:#12141A; border:none; border-radius:10px; padding:0 14px; font-size:13px; font-weight:700; cursor:pointer;">→</button>
-    </div>
+    <form id="txt-form" style="display:flex; gap:8px;">
+      <input id="txt-input" type="text" maxlength="32768" placeholder="https://..." style="flex:1; background:#16181E; border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:10px 12px; color:#F3F4F6; font-size:13px; outline:none;">
+      <button type="submit" id="txt-send" style="background:#7AA2F7; color:#12141A; border:none; border-radius:10px; padding:0 14px; font-size:13px; font-weight:700; cursor:pointer;">→</button>
+    </form>
   </div>
 </div>
 <script>
@@ -410,7 +413,7 @@ fn handle_client(app: AppHandle, state: Arc<Mutex<DropState>>, mut request: tiny
         .unwrap_or_else(|| "unknown".to_string());
 
     let expected_token = {
-        let mut st = state.lock().unwrap();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((fails, blocked_until)) = st.failed_auth.get(&client_ip).cloned() {
             if let Some(until) = blocked_until {
                 if Instant::now() < until {
@@ -436,7 +439,7 @@ fn handle_client(app: AppHandle, state: Arc<Mutex<DropState>>, mut request: tiny
 
     let req_token = extract_query_param(&url_str, "t").unwrap_or_default();
     if req_token != expected_token {
-        let mut st = state.lock().unwrap();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = st.failed_auth.entry(client_ip).or_insert((0, None));
         entry.0 = entry.0.saturating_add(1);
         if entry.0 >= 5 {
@@ -445,7 +448,7 @@ fn handle_client(app: AppHandle, state: Arc<Mutex<DropState>>, mut request: tiny
         let _ = request.respond(Response::from_string("Unauthorized: scan QR code").with_status_code(401));
         return;
     } else {
-        let mut st = state.lock().unwrap();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         st.failed_auth.remove(&client_ip);
     }
 
@@ -457,7 +460,7 @@ fn handle_client(app: AppHandle, state: Arc<Mutex<DropState>>, mut request: tiny
         let _ = request.respond(Response::from_string(html).with_header(header));
     } else if method == Method::Get && path_only == "/api/files" {
         let json = {
-            let mut st = state.lock().unwrap();
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             st.last_ping = Some(Instant::now());
             serde_json::to_string(&st.shared_files).unwrap_or_else(|_| "[]".to_string())
         };
@@ -469,7 +472,7 @@ fn handle_client(app: AppHandle, state: Arc<Mutex<DropState>>, mut request: tiny
             let trimmed = body.trim().to_string();
             if !trimmed.is_empty() && trimmed.len() <= 32768 {
                 {
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                     st.last_text = Some(trimmed.clone());
                 }
                 // Копируем в буфер обмена Windows через скрытый clip.exe (UTF-16LE)
@@ -491,7 +494,12 @@ fn handle_client(app: AppHandle, state: Arc<Mutex<DropState>>, mut request: tiny
         }
         let _ = request.respond(Response::from_string("Bad text").with_status_code(400));
     } else if method == Method::Get && path_only == "/download-all" {
-        let files_snapshot = { state.lock().unwrap().shared_files.clone() };
+        let files_snapshot = { state.lock().unwrap_or_else(|e| e.into_inner()).shared_files.clone() };
+        let total_bundle_size: u64 = files_snapshot.iter().map(|f| f.size).sum();
+        if total_bundle_size > 2 * 1024 * 1024 * 1024 {
+            let _ = request.respond(Response::from_string("Bundle exceeds 2 GB limit").with_status_code(413));
+            return;
+        }
         if files_snapshot.is_empty() {
             let _ = request.respond(Response::from_string("No files").with_status_code(404));
             return;
@@ -546,7 +554,7 @@ fn handle_client(app: AppHandle, state: Arc<Mutex<DropState>>, mut request: tiny
             safe_name.push_str(".txt");
         }
 
-        let save_dir = { state.lock().unwrap().save_dir.clone() };
+        let save_dir = { state.lock().unwrap_or_else(|e| e.into_inner()).save_dir.clone() };
         let _ = fs::create_dir_all(&save_dir);
         let mut dest = save_dir.join(&safe_name);
         let mut idx = 2usize;
@@ -586,6 +594,7 @@ fn handle_client(app: AppHandle, state: Arc<Mutex<DropState>>, mut request: tiny
                             break;
                         }
                         written += n as u64;
+                        if written > 10 * 1024 * 1024 * 1024 { ok = false; break; }
                     }
                     Err(_) => {
                         ok = false;
@@ -603,7 +612,7 @@ fn handle_client(app: AppHandle, state: Arc<Mutex<DropState>>, mut request: tiny
                 size: written,
             };
             {
-                let mut st = state.lock().unwrap();
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 st.received_files.insert(0, rec.clone());
                 st.received_files.truncate(20);
             }
@@ -719,10 +728,20 @@ fn handle_client(app: AppHandle, state: Arc<Mutex<DropState>>, mut request: tiny
 }
 
 fn start_http_server(app: AppHandle, state: Arc<Mutex<DropState>>, server: Server) {
+    let active_workers = Arc::new(AtomicUsize::new(0));
     for request in server.incoming_requests() {
+        if active_workers.load(Ordering::Relaxed) >= 24 {
+            let _ = request.respond(Response::from_string("Server busy").with_status_code(503));
+            continue;
+        }
+        active_workers.fetch_add(1, Ordering::Relaxed);
+        let workers_c = active_workers.clone();
         let app_c = app.clone();
         let st_c = state.clone();
-        thread::spawn(move || handle_client(app_c, st_c, request));
+        thread::spawn(move || {
+            handle_client(app_c, st_c, request);
+            workers_c.fetch_sub(1, Ordering::Relaxed);
+        });
     }
 }
 
@@ -752,7 +771,7 @@ fn urlencoding_decode(s: &str) -> String {
 
 #[tauri::command]
 fn get_drop_info(state: tauri::State<'_, Arc<Mutex<DropState>>>) -> DropInfo {
-    let st = state.lock().unwrap();
+    let st = state.lock().unwrap_or_else(|e| e.into_inner());
     DropInfo {
         url: st.current_url(),
         qr_svg: st.build_qr(),
@@ -769,7 +788,7 @@ fn get_drop_info(state: tauri::State<'_, Arc<Mutex<DropState>>>) -> DropInfo {
 
 #[tauri::command]
 fn cycle_ip(state: tauri::State<'_, Arc<Mutex<DropState>>>) -> DropInfo {
-    let mut st = state.lock().unwrap();
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
     if st.ips.len() > 1 {
         st.ip_idx = (st.ip_idx + 1) % st.ips.len();
     }
@@ -788,8 +807,9 @@ fn cycle_ip(state: tauri::State<'_, Arc<Mutex<DropState>>>) -> DropInfo {
 }
 
 #[tauri::command]
-fn set_drop_lang(lang: String) {
+fn set_drop_lang(app: AppHandle, lang: String) {
     save_lang(&lang);
+    let _ = app.emit("language-changed", lang);
 }
 
 #[tauri::command]
@@ -798,7 +818,7 @@ async fn pick_and_share_files(
     state: tauri::State<'_, Arc<Mutex<DropState>>>,
 ) -> Result<Vec<SharedFile>, String> {
     let picked = app.dialog().file().blocking_pick_files();
-    let mut st = state.lock().unwrap();
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(files) = picked {
         for fp in files {
             if let Ok(p) = fp.into_path() {
@@ -825,7 +845,7 @@ fn add_shared_files(
     state: tauri::State<'_, Arc<Mutex<DropState>>>,
     paths: Vec<String>,
 ) -> Vec<SharedFile> {
-    let mut st = state.lock().unwrap();
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
     for raw in paths {
         let p = PathBuf::from(&raw);
         if p.is_file() {
@@ -846,14 +866,14 @@ fn add_shared_files(
 
 #[tauri::command]
 fn remove_shared_file(state: tauri::State<'_, Arc<Mutex<DropState>>>, id: usize) -> Vec<SharedFile> {
-    let mut st = state.lock().unwrap();
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
     st.shared_files.retain(|f| f.id != id);
     st.shared_files.clone()
 }
 
 #[tauri::command]
 fn open_save_dir(state: tauri::State<'_, Arc<Mutex<DropState>>>) {
-    let dir = state.lock().unwrap().save_dir.clone();
+    let dir = state.lock().unwrap_or_else(|e| e.into_inner()).save_dir.clone();
     let _ = Command::new("explorer").arg(dir).spawn();
 }
 

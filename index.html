@@ -10,9 +10,8 @@
     <div id="view-main" class="bento-shell hidden">
       <div class="titlebar" data-tauri-drag-region>
         <div class="brand" data-tauri-drag-region>
-          <span class="dot"></span>
-          <span class="brand-name" data-tauri-drag-region>Bento Drop</span>
-          <span class="pin-pill" id="pin-badge" data-tauri-drag-region>PIN: ----</span>
+          <span class="bento-pulse"></span>
+          <span class="brand-name" data-tauri-drag-region><b>Bento</b> <span class="brand-mod">Drop</span></span>
         </div>
         <div class="controls">
           <button class="pill-btn" id="btn-open-dir" data-i18n="openDir">Downloads ↗</button>
@@ -21,19 +20,31 @@
             <button class="lang-opt active" data-lang="en">EN</button>
             <button class="lang-opt" data-lang="ru">RU</button>
           </div>
-          <button class="close-btn" id="btn-close">✕</button>
+          <button class="tray-btn" id="btn-close" title="Minimize to tray">—</button>
         </div>
       </div>
 
       <div class="grid-body" id="grid-body">
         <div class="bento-card qr-panel">
-          <div>
+          <div class="qr-head">
+            <span class="qr-title" data-i18n="qrTitle">QR Connect</span>
+            <div class="qr-head-controls">
+              <span class="pin-pill" id="pin-badge">PIN: ----</span>
+              <button class="ip-switch" id="btn-next-ip" title="Switch network adapter" aria-label="Switch network adapter">↻</button>
+            </div>
+          </div>
+          <div class="qr-stage">
             <div id="qr-box" class="qr-box"></div>
             <div class="qr-hint" data-i18n="hint">Scan with phone camera</div>
           </div>
           <div class="ip-row">
-            <button class="url-pill" id="qr-url" title="Copy URL"><span class="url-blur" id="qr-url-text">192.168.0.0:0000</span></button>
-            <button class="ip-switch hidden" id="btn-next-ip" title="Switch IP">⇄</button>
+            <button class="url-pill" id="qr-url" title="Copy URL">
+              <span class="url-blur" id="qr-url-text">192.168.0.0:0000</span>
+              <svg class="copy-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+                <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+              </svg>
+            </button>
           </div>
         </div>
 
@@ -43,10 +54,22 @@
             <button class="accent-btn" id="btn-select" data-i18n="selectBtn">+ Select</button>
           </div>
           <div id="file-list" class="file-list">
-            <div class="empty" id="empty-hint" data-i18n="empty">Drag & drop files here or click + Select</div>
+            <div class="empty" id="empty-hint">
+              <svg class="empty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242" />
+                <path d="M12 12v9" />
+                <path d="m16 16-4-4-4 4" />
+              </svg>
+              <span data-i18n="empty">Drag &amp; drop files here or click + Select</span>
+            </div>
           </div>
-          <div class="footer-bar">
-            <span class="status-txt" id="status-bar" data-i18n="ready">Same Wi-Fi required</span>
+          <button class="text-toast hidden" id="text-toast" type="button">
+            <span class="text-toast-body" id="text-toast-body"></span>
+            <span class="text-toast-mark" id="text-toast-mark">Copied to clipboard</span>
+          </button>
+          <div class="footer-bar" id="phone-status">
+            <span class="phone-dot"></span>
+            <span class="phone-txt" id="phone-txt">Waiting for connection · Same Wi-Fi required</span>
             <span class="drop-badge hidden" id="rx-counter">↓ 0</span>
           </div>
         </div>
@@ -55,15 +78,14 @@
 
     <div id="view-menu" class="menu-shell hidden">
       <div class="menu-header">
-        <span class="dot"></span>
+        <span class="bento-pulse"></span>
         <div class="menu-meta">
           <span class="menu-title">Bento Drop</span>
           <span class="menu-sub" id="m-sub">Wi-Fi server active</span>
         </div>
       </div>
-      <div class="menu-sep"></div>
       <button class="menu-item primary" id="m-open" data-i18n="mOpen">Open Bento Drop</button>
-      <button class="menu-item" id="m-auto">Autostart: Off</button><div class="menu-sep"></div>
+      <button class="menu-item" id="m-auto">Autostart: Off</button>
       <button class="menu-item danger" id="m-quit" data-i18n="mQuit">Quit</button>
     </div>
 
